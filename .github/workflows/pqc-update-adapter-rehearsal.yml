@@ -1,0 +1,154 @@
+name: Eggsact exact EggUp and EggFetch PQC rehearsal
+on:
+  push:
+    branches: [work/pqc-update-adapter-rehearsal]
+    paths: [.github/workflows/pqc-update-adapter-rehearsal.yml]
+permissions:
+  contents: read
+jobs:
+  updater:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: eggstack/eggfetch
+          ref: 4807aa17d3a986ccd43b47821133c9fac01242f2
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: eggstack/eggup
+          ref: 6371a7131f0f5eb42b9d8a151d7872f5a33e7ee1
+          path: eggup-upstream
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: "1.89.0"
+      - name: Enable only the candidate PQC feature in this disposable checkout
+        run: |
+          test "$(git -C upstream rev-parse HEAD)" = "4807aa17d3a986ccd43b47821133c9fac01242f2"
+          cp -a upstream "$RUNNER_TEMP/eggfetch-source"
+          test "$(git -C eggup-upstream rev-parse HEAD)" = "6371a7131f0f5eb42b9d8a151d7872f5a33e7ee1"
+          cp -a eggup-upstream "$RUNNER_TEMP/eggup-source"
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+          fetch = Path(os.environ["RUNNER_TEMP"]) / "eggfetch-source/crates/eggfetch-core"
+          eggup = Path(os.environ["RUNNER_TEMP"]) / "eggup-source/crates"
+          p = eggup / "eggup-eggfetch/Cargo.toml"
+          s = p.read_text()
+          old = 'eggfetch-core = { version = "0.4.0", default-features = false, features = ["http1", "tls-rustls", "tls-native-roots", "proxy"] }'
+          new = 'eggfetch-core = { path = "' + str(fetch) + '", default-features = false, features = ["http1", "tls-rustls", "tls-native-roots", "proxy", "tls-aws-lc-pqc"] }'
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          p = Path("Cargo.toml")
+          s = p.read_text()
+          old = 'eggfetch-core = { version = "0.2.0", default-features = false, features = ["http1", "tls-rustls", "tls-native-roots", "proxy"] }'
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          for name in ("eggup-acquisition", "eggup-core", "eggup-eggfetch", "eggup-eggpack"):
+              old = name + ' = { git = "https://github.com/eggstack/eggup.git", rev = "e336b3203183aa84d174e7d7bfa087ce4b61b077" }'
+              new = name + ' = { path = "' + str(eggup / name) + '" }'
+              assert s.count(old) == 1
+              s = s.replace(old, new)
+          p.write_text(s)
+          p = Path("src/update.rs")
+          s = p.read_text()
+          old = "mod tests {"
+          new = """mod tests {
+              #[tokio::test]
+              async fn pqc_rehearsal_production_registry_fetch() {
+                  let url = std::env::var("EGGSACT_FIXTURE_URL").unwrap();
+                  let result = eggup_get_text(&url, 1024, "registry rehearsal").await;
+                  if std::env::var("EGGSACT_EXPECT_TRUST").as_deref() == Ok("yes") {
+                      let value: serde_json::Value = serde_json::from_str(&result.unwrap()).unwrap();
+                      assert_eq!(value["versions"][1]["num"], "0.4.1");
+                  } else {
+                      assert!(result.is_err(), "untrusted fixture peer accepted");
+                  }
+              }
+          """
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          # Change only the response of the disposable upstream test peer.
+          p = Path(os.environ["RUNNER_TEMP"]) / "eggfetch-source/crates/eggfetch-cli/examples/pqc_release_peer.rs"
+          s = p.read_text()
+          old = r'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+          body = '{"versions":[{"num":"0.4.0","yanked":false},{"num":"0.4.1","yanked":false}]}'
+          new = rf'HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n' + body.replace('"', r'\"')
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          # Make a distinct private CA and an IPv4 SAN leaf; native trust
+          # is deliberately installed into the disposable runner below.
+          old = 'let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;'
+          new = '''let mut ca_params = rcgen::CertificateParams::default();
+              ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+              let ca_key = rcgen::KeyPair::generate()?;
+              let ca = ca_params.self_signed(&ca_key)?;
+              let leaf_key = rcgen::KeyPair::generate()?;
+              let leaf = rcgen::CertificateParams::new(vec!["127.0.0.1".into()])?
+                  .signed_by(&leaf_key, &ca, &ca_key)?;'''
+          assert s.count(old) == 1
+          s = s.replace(old, new).replace('certificate.cert.pem()', 'ca.pem()').replace('certificate.cert.der()', 'leaf.der()').replace('certificate.key_pair.serialize_der()', 'leaf_key.serialize_der()')
+          old = 'let Ok(Ok(mut tls)) = timeout(Duration::from_secs(5), acceptor.accept(socket)).await else {\n            continue;\n        };'
+          new = '''let mut tls = match timeout(Duration::from_secs(5), acceptor.accept(socket)).await {
+                      Ok(Ok(tls)) => tls,
+                      other => { eprintln!("fixture handshake refused: {:?}", other.err().map(|e| e.to_string()).unwrap_or_default()); continue; }
+                  };'''
+          # Do not print private material. Log actual handshake refusal reason.
+          new = '''let mut tls = match timeout(Duration::from_secs(5), acceptor.accept(socket)).await {
+                      Ok(Ok(tls)) => tls,
+                      Ok(Err(err)) => { eprintln!("fixture handshake refused: {err:?}"); continue; },
+                      Err(err) => { eprintln!("fixture handshake timeout: {err:?}"); continue; },
+                  };'''
+          assert s.count(old) == 1
+          p.write_text(s.replace(old, new))
+          PY
+          cargo test -p eggsact --bin eggsact update::tests -- --skip pqc_rehearsal_production_registry_fetch --test-threads=1
+          cargo tree --locked -p eggsact -e features -i eggfetch-core | tee "$RUNNER_TEMP/features.txt"
+          grep -F 'eggfetch-core feature "tls-aws-lc-pqc"' "$RUNNER_TEMP/features.txt"
+          if grep -F 'eggfetch-core feature "http3"' "$RUNNER_TEMP/features.txt"; then exit 1; fi
+          cargo build --locked --manifest-path "$RUNNER_TEMP/eggfetch-source/Cargo.toml" -p eggfetch-cli --example pqc_release_peer
+      - name: Verify real updater dry-run through private HTTPS peers
+        run: |
+          set -euo pipefail
+          peer="$RUNNER_TEMP/eggfetch-source/target/debug/examples/pqc_release_peer"
+          work="$(mktemp -d)"
+          pid=""
+          anchor="/usr/local/share/ca-certificates/eggstack-private-pqc-rehearsal.crt"
+          test ! -e "$anchor"
+          cleanup() {
+            if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || true; fi
+            if test -e "$anchor"; then sudo rm -f "$anchor"; sudo update-ca-certificates --fresh >/dev/null; fi
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          for mode in mixed classical; do
+            root="$work/$mode"
+            mkdir -p "$root"
+            "$peer" "$root" "$mode" > "$root/peer.log" 2>&1 &
+            pid=$!
+            for i in $(seq 1 50); do test -s "$root/port" && break; sleep .1; done
+            test -s "$root/port"
+            export EGGSACT_FIXTURE_URL="https://127.0.0.1:$(cat "$root/port")/api"
+            unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy
+            # The actual native root loader reads the OS CA bundle.
+            env -u SSL_CERT_FILE EGGSACT_EXPECT_TRUST=no cargo test --locked -p eggsact --bin eggsact update::tests::pqc_rehearsal_production_registry_fetch -- --exact --nocapture
+            cat "$root/peer.log"
+            grep -Ei 'fixture handshake refused:.*(UnknownCA|BadCertificate|CertificateUnknown|unknown issuer)' "$root/peer.log"
+            if grep -q '^group=' "$root/peer.log"; then exit 1; fi
+            sudo install -m 0644 "$root/ca.pem" "$anchor"
+            sudo update-ca-certificates >/dev/null
+            env -u SSL_CERT_FILE EGGSACT_EXPECT_TRUST=yes cargo test --locked -p eggsact --bin eggsact update::tests::pqc_rehearsal_production_registry_fetch -- --exact --nocapture || { cat "$root/peer.log"; exit 1; }
+            cat "$root/peer.log"
+            if [ "$mode" = mixed ]; then grep -Fx 'group=X25519MLKEM768' "$root/peer.log"; else grep -Fx 'group=X25519' "$root/peer.log"; fi
+            sudo rm "$anchor"
+            sudo update-ca-certificates --fresh >/dev/null
+            kill "$pid"
+            wait "$pid" || true
+            pid=""
+          done
