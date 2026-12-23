@@ -62,6 +62,14 @@ jobs:
           new = "io @ E::Io { .. } => format!(\"failed while reading release asset ({what}) from {redacted}: {io}\"),"
           assert s.count(old) == 1
           s = s.replace(old, new)
+          old = "        let mut revs = Vec::new();\n        for line in manifest.lines() {\n            let trimmed = line.trim();\n            if trimmed.starts_with(\"eggup-\") {\n                let rev = trimmed\n                    .split(\"rev =\")\n                    .nth(1)\n                    .expect(\"every eggup dependency pins an exact rev\")\n                    .trim()\n                    .trim_matches(|c| c == '\"' || c == '}' || c == ' ')\n                    .to_owned();\n                assert_eq!(rev.len(), 40, \"rev is a full commit SHA, not a branch\");\n                revs.push(rev);\n            }\n        }\n        assert_eq!(revs.len(), 4, \"core, acquisition, eggfetch, and eggpack\");\n        assert!(\n            revs.windows(2).all(|pair| pair[0] == pair[1]),\n            \"one Eggup revision, no mixed sources: {revs:?}\"\n        );\n"
+          new = "        let source = std::path::PathBuf::from(std::env::var(\"RUNNER_TEMP\").unwrap()).join(\"eggup-source/crates\");\n        let mut names = Vec::new();\n        for line in manifest.lines() {\n            let trimmed = line.trim();\n            if trimmed.starts_with(\"eggup-\") {\n                let name = trimmed.split(\" = \").next().unwrap();\n                let expected = format!(\"{name} = {{ path = \\\"{}\\\" }}\", source.join(name).display());\n                assert_eq!(trimmed, expected);\n                names.push(name);\n            }\n        }\n        names.sort_unstable();\n        assert_eq!(names, [\"eggup-acquisition\", \"eggup-core\", \"eggup-eggfetch\", \"eggup-eggpack\"]);\n"
+          assert s.count(old) == 1
+          s = s.replace(old, new)
+          old = "identities[0].contains(\"https://github.com/eggstack/eggup.git?rev=\")"
+          new = "identities[0].contains(format!(\"({}/eggup-source/crates/{package})\", std::env::var(\"RUNNER_TEMP\").unwrap()).as_str())"
+          assert s.count(old) == 1
+          s = s.replace(old, new)
           old = "mod tests {"
           new = """mod tests {
               #[test]
