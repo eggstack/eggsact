@@ -58,8 +58,20 @@ jobs:
           p.write_text(s)
           p = Path("src/update.rs")
           s = p.read_text()
+          old = "E::Io(d) => format!(\"failed while reading release asset ({what}) from {redacted}: {d}\"),"
+          new = "io @ E::Io { .. } => format!(\"failed while reading release asset ({what}) from {redacted}: {io}\"),"
+          assert s.count(old) == 1
+          s = s.replace(old, new)
           old = "mod tests {"
           new = """mod tests {
+              #[test]
+              fn pqc_rehearsal_typed_io_mapping() {
+                  let err = eggup_acquisition::AcquisitionError::__adapter_io("read artifact", std::io::Error::other("disk read failed"));
+                  let detail = map_eggup_error(err, "https://example.invalid/release", "fixture");
+                  assert!(detail.contains("failed while reading release asset (fixture)"));
+                  assert!(detail.contains("read artifact"));
+                  assert!(detail.contains("disk read failed"));
+              }
               #[tokio::test]
               async fn pqc_rehearsal_production_registry_fetch() {
                   let url = std::env::var("EGGSACT_FIXTURE_URL").unwrap();
